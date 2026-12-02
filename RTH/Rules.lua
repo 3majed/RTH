@@ -1091,9 +1091,37 @@ local function tradeIncomingProblem()
     end
   end
 end
+-- a soulbound item can only sit in a trade while its loot-trade timer runs ("You may trade this item with players
+-- that were also eligible to loot..."), so a trade of only such items and no gold is handing loot over from a
+-- dungeon you ran together - allowed with anyone (user request 2026-12-02: an LFD random looted the user's item)
+local function isBoP(link)
+  scan:ClearLines()
+  scan:SetOwner(UIParent, "ANCHOR_NONE")
+  scan:SetHyperlink(link)
+  for i = 2, math.min(scan:NumLines(), 5) do
+    local text = _G["RTHScanTooltipTextLeft" .. i]:GetText()
+    if text == ITEM_BIND_ON_PICKUP or text == ITEM_SOULBOUND then return true end
+  end
+end
+local function lootTradeOnly()
+  if (GetPlayerTradeMoney() or 0) > 0 or (GetTargetTradeMoney() or 0) > 0 then return false end
+  local any = false
+  for i = 1, (MAX_TRADABLE_ITEMS or 6) do
+    for _, link in ipairs({ GetTradePlayerItemLink(i) or false, GetTradeTargetItemLink(i) or false }) do
+      if link then
+        if not isBoP(link) then return false end
+        any = true
+      end
+    end
+  end
+  return any
+end
 blockButton(TradeFrameTradeButton, function()
   local who = tradeOutsider()
-  if who then return { "You can't trade with " .. who .. ": not a guild member." } end
+  if who and not lootTradeOnly() then
+    return { "You can't trade with " .. who .. ": not a guild member.",
+             "Only loot from a dungeon you ran together (it shows a trade timer) can be handed over - no gold." }
+  end
   local link, r = tradeIncomingProblem()
   if link then return { "You'd get " .. link .. " - you're not allowed to have it:", tostring(r), "Ask them to take it out of the trade." } end
 end)
@@ -1105,6 +1133,9 @@ local function recheckTrade()
   if on == 1 or on == true or (b.rthBlock and b.rthBlock.on) then TradeFrameTradeButton_Enable() end
 end
 RTH.On("TRADE_TARGET_ITEM_CHANGED", recheckTrade)
+RTH.On("TRADE_PLAYER_ITEM_CHANGED", recheckTrade)
+RTH.On("TRADE_MONEY_CHANGED", recheckTrade)
+RTH.On("PLAYER_TRADE_MONEY", recheckTrade)
 
 -- ...and a popup says so in plain words (user request 2026-11-20). Once per person per session.
 local tradeWarned = {}
@@ -1114,7 +1145,8 @@ function RTH.ShowTradeWarning(who)
     text = "|cffd9a441Road to Halion|r\n\n|cffffd040%s|r is not in your guild, so the Trade button is blocked.\n\n"
       .. "|cffff4040Why:|r giving or getting ANY gold from someone outside the guild breaks the rules - "
       .. "even a small tip for an enchant. Players outside the guild almost always want a tip, so trading "
-      .. "with them is turned off.\n\n|cff40ff40Trade with guild members instead|r - gold between guild members is fine.",
+      .. "with them is turned off.\n\n|cff40ff40Trade with guild members instead|r - gold between guild members is fine.\n\n"
+      .. "|cff40ff40One exception:|r loot from a dungeon you ran together (it shows a trade timer) can still be handed over, with no gold.",
     button1 = OKAY or "OK",
     timeout = 0, whileDead = 1, hideOnEscape = 1,
   }
@@ -1387,18 +1419,21 @@ RTH.Hook("UseAction", function(slot)
   if kind == "item" then clicked("item:" .. tostring(id)) end
 end)
 
--- Crazy Alchemist's Potion "sometimes has the effect of an additional random potion": the server casts that other
--- potion's spell on you (Wild Magic, Speed...). Those casts belong to the Crazy Alchemist's Potion, not to a potion
--- you drank (bug 2026-11-22: "used Wild Magic" logged right after drinking one).
-local CRAZY = 40077
-local bonusUntil = 0
-local function onlyPotions(items)
-  for _, id in ipairs(items) do
-    local u = RTH_UseItems[id]
-    if not u or u[1] ~= "potion" then return false end
-  end
-  return true
+-- Potions whose side effect is another potion or elixir: the server's script casts that other spell on you right
+-- after. Those casts belong to the potion you drank, not to a potion or elixir you used (bug 2026-11-22: "used Wild
+-- Magic" logged right after a Crazy Alchemist's Potion). The lists are the server scripts' own
+-- (spell_item_crazy_alchemists_potion, spell_item_mad_alchemists_potion), so a real elixir is still checked.
+local SIDE_EFFECTS = {
+  [53750] = { 43185, 53750, 53761, 53762, 53908, 53909, 53910, 53911, 53913, 53914, 53915, 53753, 43186 },  -- Crazy Alchemist's Potion
+  [45051] = { 33720, 54452, 33726, 28490, 28491, 28493, 54494, 28501, 28503, 38954,                       -- Mad Alchemist's Potion:
+              39625, 39626, 39627, 39628, 28502, 28514, 28489, 28496 },                                   -- a random elixir
+}
+for parent, list in pairs(SIDE_EFFECTS) do
+  local set = {}
+  for _, s in ipairs(list) do set[s] = true end
+  SIDE_EFFECTS[parent] = set
 end
+local bonusFrom, bonusUntil = nil, 0
 
 local playerGUID   -- cached: this handler sees every cast in the raid
 RTH.On("COMBAT_LOG_EVENT_UNFILTERED", function(_, event, srcGUID, _, _, _, _, _, spellId, spellName)
@@ -1406,11 +1441,11 @@ RTH.On("COMBAT_LOG_EVENT_UNFILTERED", function(_, event, srcGUID, _, _, _, _, _,
   playerGUID = playerGUID or UnitGUID("player")
   if srcGUID ~= playerGUID or not RTH.Active() then return end
   local items = RTH_UseSpell[spellId]
-  local crazy = RTH_UseItems[CRAZY]
-  if crazy and spellId == crazy[3] then
-    bonusUntil = GetTime() + 2   -- its random extra potion effect lands right after
-  elseif items and GetTime() < bonusUntil and onlyPotions(items) then
-    return
+  if bonusFrom and GetTime() < bonusUntil and SIDE_EFFECTS[bonusFrom][spellId] and spellId ~= bonusFrom then
+    return   -- its random extra effect, landing right after
+  end
+  if SIDE_EFFECTS[spellId] then
+    bonusFrom, bonusUntil = spellId, GetTime() + 2
   end
   if sharedUse(spellId) then return end
   if lastUse and GetTime() - lastUse.t < 3 and RTH_UseItems[lastUse.id][3] == spellId then

@@ -1148,13 +1148,14 @@ RTH_UseSpellShared = {
 -- RTH_PatchFix[itemID] = phase: items ItemVersion (first game build each item id appeared in) first saw in a LATER
 -- patch than RTH's own data said (epic gems and Crusader Orbs from 3.2, 3.1 glyphs, 3.3.3 Ahune cloaks...).
 -- Rules.lua raises RTH_ItemPatch / RTH_UseItems / RTH_CraftedConsumables / RTH_Gems to it at load. Not included:
--- holiday items, leveling items and low-level recipes (open from the start), the 3.1 re-issued flasks.
+-- holiday items, leveling items and low-level recipes (open from the start), the 3.1 re-issued flasks,
+-- Book of Glyph Mastery 45912 (user rule 2026-12-02: allowed from phase 1).
 RTH_PatchFix = {
   [13906]=5,[34518]=4,[34519]=4,[35664]=3,[35665]=3,[36919]=3,[36922]=3,[36925]=3,[36928]=3,[36931]=3,[36934]=3,
   [37329]=4,[37335]=3,[37337]=5,[37343]=4,[37346]=4,[37348]=3,[38605]=2,[41719]=2,[44627]=3,[45002]=2,[45052]=2,
   [45056]=2,[45060]=2,[45087]=2,[45188]=3,[45189]=3,[45622]=2,[45628]=2,[45664]=2,[45666]=2,[45667]=2,[45668]=2,
   [45669]=2,[45670]=2,[45671]=2,[45672]=2,[45673]=2,[45674]=2,[45760]=2,[45768]=2,[45775]=2,[45776]=2,[45804]=2,
-  [45805]=2,[45861]=2,[45907]=2,[45909]=2,[45912]=2,[45998]=2,[46026]=2,[46098]=2,[46324]=2,[46398]=4,[46783]=3,
+  [45805]=2,[45861]=2,[45907]=2,[45909]=2,[45998]=2,[46026]=2,[46098]=2,[46324]=2,[46398]=4,[46783]=3,
   [46820]=3,[46821]=3,[46847]=3,[46849]=3,[47556]=3,[48720]=3,[49227]=3,[49778]=4,[49908]=4,[50045]=4,[50055]=4,
   [50057]=4,[50816]=4,[51809]=4,[51958]=4,[52200]=4,[52201]=4,[52251]=4,[52252]=4,[52253]=4,[54068]=5,[54069]=4,
   [54291]=4,[54469]=4,[54470]=4,[54801]=4,[54802]=4,[54803]=4,[54804]=4,[54805]=4,[54806]=4,

@@ -345,6 +345,33 @@ local function initDB()
       for _, key in ipairs({ "gearList", "lockouts" }) do
         for i, e in pairs(m[key] or {}) do if type(e) ~= "table" then m[key][i] = nil end end
       end
+      -- (2026-12-02) the ENTRIES too: the relay builds messages from them (Sync.lua relayMember, now also on other
+      -- players' logins) - one value of the wrong type stopped that player's whole copy with an error
+      for i, e in pairs(m.gearList or {}) do
+        if type(i) ~= "number" or type(e.item) ~= "string" then m.gearList[i] = nil
+        else
+          if type(e.slot) ~= "number" then e.slot = nil end
+          if type(e.reason) ~= "string" then e.reason = nil end
+          e.bad = e.bad == true or nil
+        end
+      end
+      if m.lockouts then
+        m.lockouts = records(m.lockouts, { name = "string", id = "number", ends = "number", size = "number" })
+        for _, l in ipairs(m.lockouts) do l.heroic = l.heroic == true end
+      end
+      m.lockParts = nil   -- only a buffer while a lockout list arrives in parts: rebuilt by the next one
+      m.profs, m.profMax = map(m.profs, "number", "number"), m.profMax and map(m.profMax, "number", "number") or nil
+      m.recipes = map(m.recipes, "number", "boolean")
+      if m.recipeSkill then m.recipeSkill = map(m.recipeSkill, "number", "number") end
+      if m.tradeLinks then m.tradeLinks = map(m.tradeLinks, "number", "string") end
+      if m.cooldowns then m.cooldowns = map(m.cooldowns, "string", "number") end
+      for _, key in ipairs({ "gearBad", "gearCheck", "worn" }) do
+        if m[key] ~= nil and type(m[key]) ~= "number" then m[key] = nil end
+      end
+      for _, key in ipairs({ "version", "gearReason" }) do
+        if m[key] ~= nil and type(m[key]) ~= "string" then m[key] = nil end
+      end
+      if m.gate and m.gate.sig ~= nil and type(m.gate.sig) ~= "string" then m.gate.sig = nil end
       members[name] = m
     end
   end

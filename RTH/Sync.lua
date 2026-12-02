@@ -22,8 +22,12 @@
 --   q  "I don't have the guild master's rules" (GUILD)    u  a member's copy of them: G|<G fields> or N|<N fields>
 --   W / w may carry "|1": this account never had the full list of deletes - send all of them (90 days)
 --   Relay (see "relay" below): what offline players sent, passed on by whoever is online
---   I  login list (GUILD): batch|part|parts|logWindow|name:age,...   o  offer (whisper): logCount|name:age,...
---   g  "send me these players" (whisper): name,...    s  a player's copy (whisper): name|age|kind|<that kind's fields>
+--   I  login list (GUILD): batch|part|parts|logWindow|name:age:have,...   o  offer (whisper): logCount|name:age:have,...
+--   g  "send me these players" (whisper): name or name:kinds,...    s  a player's copy (whisper): name|age|kind|<fields>
+--   a  news (GUILD): batch|part|parts|name:age:have,...  - offline players we just got newer copies of in our own
+--      login round (our "I" went out before they arrived); others fetch from us what they lack, like from an "I"
+--   (have / kinds = which kinds of that player's data a copy holds, base 36 bits - see "what a copy holds" below;
+--    1.8.0 and older send name:age only and ignore the extra field)
 --   w  "send me the log since" (whisper): seconds       x  a log entry (whisper), like X but with ages instead of times
 --   (older versions ignore these kinds: nobody has to update for the rest to keep working)
 -- Bulky messages (R, T) go through a queue, ~4 a second, so a group forming doesn't flood the server.
@@ -1035,8 +1039,91 @@ end
 local RELAY_FRESHER = 60          -- an offer must be at least this much newer than our copy
 local RELAY_WAIT = 8              -- how long C collects offers
 local RELAY_MAX_NAMES = 40        -- players one "g" request can ask for
-local relayAsk                    -- C's side: { offers = { sender = { log = n, names = { name = age } } } }
+local relayAsk                    -- C's side: { offers = { sender = { log = n, names = { name = { age, have } } } } }
 local relayLog = { peer = nil, kills = 0, breaks = 0, notes = 0, pages = 0 }
+
+-- ---- what a copy holds (2026-12-02, user: "if they don't have that data, the rest can get it")
+-- "How old is your copy of Bob" alone missed this: C heard Bob's status yesterday but never got his recipes, A has
+-- them from three days ago -> C's copy counted as newer, so nobody offered, and C never got Bob's recipes until Bob
+-- himself was online. Now each copy also says WHICH kinds it holds, as bits. Anyone holding a kind C has nothing of
+-- offers it (even an older copy); C still takes the freshest copy, plus the missing kinds from one other sender.
+-- A kind filled that way only fills a gap: it never replaces data C already had (handlers.s).
+local KIND_BIT = { V = 1, P = 2, R = 4, T = 8, C = 16, S = 32, Q = 64, L = 128, D = 256 }
+local KIND_ORDER = { "V", "P", "R", "T", "C", "S", "Q", "L", "D" }
+local ALL_KINDS = 511
+local function hasBit(mask, b) return mask % (b + b) >= b end
+local function bitsOf(mask, notIn)   -- the kinds in mask that are not in notIn
+  local out = 0
+  for _, k in ipairs(KIND_ORDER) do
+    local b = KIND_BIT[k]
+    if hasBit(mask, b) and not hasBit(notIn or 0, b) then out = out + b end
+  end
+  return out
+end
+local function bitCount(mask)
+  local n = 0
+  for _, k in ipairs(KIND_ORDER) do if hasBit(mask, KIND_BIT[k]) then n = n + 1 end end
+  return n
+end
+-- which kinds of this player's data we hold - exactly what relayMember would pass on
+local function haveMask(m, now)
+  if type(m) ~= "table" then return 0 end
+  local mask, add = 0, nil
+  add = function(k) mask = mask + KIND_BIT[k] end
+  if m.version then add("V") end
+  if next(m.profs or {}) then
+    add("P")
+    for spell in pairs(m.recipeSkill or {}) do if (m.recipes or {})[spell] then add("R"); break end end
+  end
+  if next(m.tradeLinks or {}) then add("T") end
+  if m.cooldowns and next(m.cooldowns) then add("C") end
+  if m.statusT then add("S") end
+  if m.gearListT then add("Q") end
+  for _, l in ipairs(m.lockouts or {}) do if type(l.ends) == "number" and l.ends > now then add("L"); break end end
+  if m.gate and m.gate.v14 and type(m.phase) == "number" then add("D") end
+  return mask
+end
+local function maskOf(s)   -- "" (an older RTH) -> nil = unknown
+  if type(s) ~= "string" or s == "" or #s > 4 or not s:match("^%w+$") then return nil end
+  local n = tonumber(s, 36)
+  return n and n >= 0 and n <= ALL_KINDS and n or nil
+end
+-- C's side: kinds we had nothing of when we asked (RelayPick, or a newcomer's list in handlers.I), and which sender
+-- fills each one. A gap stays open 2 minutes - long enough for that round's copies to arrive.
+local relayMissing = {}   -- name -> { bits = mask, by = { kind = sender } }
+local function openGap(name, bits)
+  if not bits or bits <= 0 then return end
+  local gap = relayMissing[name]
+  if gap then gap.bits = gap.bits + bitsOf(bits, gap.bits) else relayMissing[name] = { bits = bits, by = {} } end
+  RTH.After("relayGap" .. name, 120, function() relayMissing[name] = nil end)
+end
+
+-- ---- news (2026-12-02, user: "what about [data picked up mid-session]?") Our login list goes out ~25 s after login,
+-- BEFORE our own relay round brings in newer copies - so players already online never heard that we now hold them.
+-- When copies we asked for in our login round arrive, we tell the guild once, 10 s after the last one:
+--   a  news (GUILD): batch|part|parts|name:age:have,...   (like I, only the players that just got newer here)
+-- Everyone online reads it like a login list and fetches what they lack (fetchFrom). Only OUR login round's copies
+-- are announced: a copy fetched because of someone else's list or news was announced by them already (no echo).
+local relayPicked, relayNews = {}, {}   -- names asked for in our own RelayPick / that then arrived here
+local function sendNews()
+  local now, list = time(), {}
+  for name in pairs(relayNews) do
+    local m = RTH.db.group.members[name]
+    if type(m) == "table" and type(m.seen) == "number" and now - m.seen < 14 * 86400 and RTH.GuildOnline(name) ~= true then
+      list[#list + 1] = name .. ":" .. math.max(0, now - m.seen) .. ":" .. b36(haveMask(m, now))
+    end
+  end
+  wipe(relayNews)
+  if not list[1] or not IsInGuild() then return end
+  table.sort(list)
+  local chunks, batch = chunked(list, 200), newBatch()
+  for i, c in ipairs(chunks) do RTH.SendQueued("a" .. i, "a", batch .. "|" .. i .. "|" .. #chunks .. "|" .. c) end
+end
+local function noteNews(name)
+  if not relayPicked[name] then return end
+  relayNews[name] = true
+  RTH.After("relayNews", 10, sendNews)   -- (the same key again restarts the wait: one message per round)
+end
 
 -- a player whose copy we may pass on: in the guild (or the core list), not us, not the asker, still in the
 -- challenge, heard in the last 14 days, and offline (an online player answers the hello itself)
@@ -1061,7 +1148,7 @@ function RTH.RelayAsk()
   local g, now, list = RTH.db.group, time(), {}
   for name, m in pairs(g.members) do
     if type(m) == "table" and type(m.seen) == "number" and now - m.seen < 14 * 86400 then
-      list[#list + 1] = name .. ":" .. math.max(0, now - m.seen)
+      list[#list + 1] = name .. ":" .. math.max(0, now - m.seen) .. ":" .. b36(haveMask(m, now))
     end
   end
   -- the log: from our last relay catch-up (10 minutes overlap - the dedupe skips repeats), 30 days at most
@@ -1074,7 +1161,50 @@ function RTH.RelayAsk()
   RTH.After("relayPick", RELAY_WAIT + #chunks * 0.25, function() RTH.RelayPick() end)
 end
 
--- 2. everyone else: offer what's newer
+-- a list of "name:age:have" (I, a) -> { name = { age, have } } (an older RTH sends no "have")
+local function parseHolds(items)
+  local theirs = {}
+  for _, e in ipairs(items) do
+    local name, age, have = e:match("^([^:]+):(%d+):?(%w*)$")
+    age = int(age, 0)
+    if name and age then theirs[name] = { age = age, have = maskOf(have) } end
+  end
+  return theirs
+end
+
+-- (2026-12-02, user: "also when someone logs in, not only my login") a guild member's list of what THEY hold (their
+-- login list "I", or their news "a" below): a copy of an offline player that is newer than ours, or holds a kind we
+-- have nothing of, is fetched from them - no broadcast, just a whisper to them (a 1.8.0 list: newer copies only)
+local function fetchFrom(sender, theirs)
+  local now, fetch, gaps = time(), {}, {}
+  for name, t in pairs(theirs) do
+    if name ~= RTH.PlayerName() and name ~= sender and (RTH.IsGuildMember(name) or RTH.IsCore(name))
+      and RTH.GuildOnline(name) ~= true and t.age < 14 * 86400 then
+      local m = RTH.db.group.members[name]
+      local ours = type(m) == "table" and type(m.seen) == "number" and (now - m.seen) or math.huge
+      local lack = t.have and bitsOf(t.have, haveMask(m, now)) or 0
+      if t.age + RELAY_FRESHER < ours then
+        fetch[#fetch + 1] = name
+        gaps[name] = lack
+      elseif lack > 0 then
+        fetch[#fetch + 1] = name .. ":" .. b36(lack)   -- only those kinds
+        gaps[name] = lack
+      end
+    end
+  end
+  if fetch[1] then
+    while #fetch > RELAY_MAX_NAMES do table.remove(fetch) end
+    table.sort(fetch)
+    -- a random wait: everyone online reads the same list - not all whispering the newcomer in the same moment
+    RTH.After("relayFetch" .. sender, 2 + math.random() * 4, function()
+      for name, lack in pairs(gaps) do openGap(name, lack) end   -- open from when we ask (2 minutes)
+      RTH.CancelQueued("gf", sender)   -- (own keys: never replaces a "g" of our own login round to them)
+      for i, c in ipairs(chunked(fetch, 200)) do RTH.SendQueued("gf" .. i, "g", c, sender) end
+    end)
+  end
+end
+
+-- 2. everyone else: offer what's newer (and fetch what the newcomer holds that we lack)
 handlers.I = function(sender, batch, part, parts, window, list)
   if not IsInGuild() or not RTH.IsGuildMember(sender) then return end
   local items = {}
@@ -1082,17 +1212,17 @@ handlers.I = function(sender, batch, part, parts, window, list)
   items = collect(sender .. ">I", batch, int(part, 1, MAX_PARTS), int(parts, 1, MAX_PARTS), items)
   if not items then return end
   window = int(window, 0, CATCHUP_DAYS * 86400) or 0
-  local theirs = {}
-  for _, e in ipairs(items) do
-    local name, age = e:match("^(.+):(%d+)$")
-    age = int(age, 0)
-    if name and age then theirs[name] = age end
-  end
+  local theirs = parseHolds(items)
   local now, offer = time(), {}
+  fetchFrom(sender, theirs)
   for name, m in pairs(RTH.db.group.members) do
     if relayable(name, m, sender) then
-      local mine = now - m.seen
-      if not theirs[name] or theirs[name] > mine + RELAY_FRESHER then offer[#offer + 1] = name .. ":" .. mine end
+      local mine, have = now - m.seen, haveMask(m, now)
+      local t = theirs[name]
+      -- offer when ours is newer, or when we hold a kind of their data they have nothing of
+      if not t or t.age > mine + RELAY_FRESHER or (t.have and bitsOf(have, t.have) > 0) then
+        offer[#offer + 1] = name .. ":" .. mine .. ":" .. b36(have)
+      end
     end
   end
   local n = logCount(window)
@@ -1104,15 +1234,25 @@ handlers.I = function(sender, batch, part, parts, window, list)
   end)
 end
 
+-- someone's news: the offline players they just got newer copies of (see "news" above) - fetch what we lack
+handlers.a = function(sender, batch, part, parts, list)
+  if not IsInGuild() or not RTH.IsGuildMember(sender) then return end
+  local items = {}
+  for e in (list or ""):gmatch("[^,]+") do items[#items + 1] = e end
+  items = collect(sender .. ">a", batch, int(part, 1, MAX_PARTS), int(parts, 1, MAX_PARTS), items)
+  if items then fetchFrom(sender, parseHolds(items)) end
+end
+
 -- C: collect the offers
 handlers.o = function(sender, n, list)
   if not relayAsk or not RTH.IsGuildMember(sender) then return end
   local o = relayAsk.offers[sender] or { log = 0, names = {} }
   relayAsk.offers[sender] = o
   o.log = math.max(o.log, int(n, 0, 99999) or 0)
-  for name, age in (list or ""):gmatch("([^,:]+):(%d+)") do
+  for e in (list or ""):gmatch("[^,]+") do
+    local name, age, have = e:match("^([^:]+):(%d+):?(%w*)$")   -- (an older RTH sends no "have": unknown)
     age = int(age, 0)
-    if age then o.names[name] = age end
+    if name and age then o.names[name] = { age = age, have = maskOf(have) } end
   end
 end
 
@@ -1121,21 +1261,49 @@ function RTH.RelayPick()
   local ask = relayAsk
   relayAsk = nil
   if not ask then return end
-  local now, best = time(), {}
+  local now, cands = time(), {}
   for sender, o in pairs(ask.offers) do
-    for name, age in pairs(o.names) do
-      local m = RTH.db.group.members[name]
-      local ours = m and type(m.seen) == "number" and (now - m.seen) or math.huge
-      if name ~= RTH.PlayerName() and age + RELAY_FRESHER < ours and (not best[name] or age < best[name].age) then
-        best[name] = { sender = sender, age = age }
+    for name, e in pairs(o.names) do
+      if name ~= RTH.PlayerName() then
+        cands[name] = cands[name] or {}
+        table.insert(cands[name], { sender = sender, age = e.age, have = e.have })
       end
     end
   end
+  -- per player: the freshest copy that is newer than ours (all of it), and - for kinds we have nothing of that it
+  -- doesn't hold - the copy holding most of them (only those kinds: "name:kinds")
   local per = {}
-  for name, b in pairs(best) do
-    per[b.sender] = per[b.sender] or {}
-    if #per[b.sender] < RELAY_MAX_NAMES then table.insert(per[b.sender], name) end
+  local function ask1(sender, entry)
+    per[sender] = per[sender] or {}
+    if #per[sender] < RELAY_MAX_NAMES then table.insert(per[sender], entry) end
   end
+  for name, list in pairs(cands) do
+    local m = RTH.db.group.members[name]
+    local ours = m and type(m.seen) == "number" and (now - m.seen) or math.huge
+    local mine = haveMask(m, now)
+    local fresh
+    for _, c in ipairs(list) do
+      if c.age + RELAY_FRESHER < ours and (not fresh or c.age < fresh.age) then fresh = c end
+    end
+    local wanted = 0   -- kinds we lack that some copy holds
+    for _, c in ipairs(list) do if c.have then wanted = wanted + bitsOf(bitsOf(c.have, mine), wanted) end end
+    local remaining = bitsOf(wanted, fresh and (fresh.have or ALL_KINDS) or 0)
+    if fresh then ask1(fresh.sender, name); relayPicked[name] = true end
+    if remaining > 0 then
+      local fill, fillN
+      for _, c in ipairs(list) do
+        local n = c ~= fresh and c.have and bitCount(bitsOf(c.have, bitsOf(ALL_KINDS, remaining))) or 0
+        if n > 0 and (not fill or n > fillN or (n == fillN and c.age < fill.age)) then fill, fillN = c, n end
+      end
+      if fill then
+        local kinds = bitsOf(fill.have, bitsOf(ALL_KINDS, remaining))
+        ask1(fill.sender, name .. ":" .. b36(kinds))
+        relayPicked[name] = true
+      end
+    end
+    openGap(name, bitsOf(wanted, mine))   -- (open 2 minutes: while this round's copies arrive)
+  end
+  RTH.After("relayPickedClear", 180, function() wipe(relayPicked) end)   -- this round's copies are in by then
   for sender, names in pairs(per) do
     table.sort(names)
     for i, c in ipairs(chunked(names, 200)) do RTH.SendQueued("g" .. i, "g", c, sender) end
@@ -1161,19 +1329,21 @@ local function relaySend(to, name, age, kind, i, payload)
   if #msg + 2 > 250 then return end   -- too long with the name in front: skip it (never send it cut)
   RTH.SendQueued("s" .. name .. kind .. i, "s", msg, to)
 end
-local function relayMember(to, name)
+-- kinds = only these kinds (a gap-filling request, "name:kinds"); nil = everything
+local function relayMember(to, name, kinds)
   local m = RTH.db.group.members[name]
   if not relayable(name, m, to) then return end
   local now = time()
   local age = now - m.seen
-  if m.version then relaySend(to, name, age, "V", 1, tostring(m.version)) end
-  if next(m.profs or {}) then
+  local function want(k) return not kinds or hasBit(kinds, KIND_BIT[k]) end
+  if m.version and want("V") then relaySend(to, name, age, "V", 1, tostring(m.version)) end
+  if next(m.profs or {}) and (want("P") or want("R")) then
     local parts = {}
     for skill, rank in pairs(m.profs) do parts[#parts + 1] = skill .. ":" .. rank .. ":" .. ((m.profMax or {})[skill] or 0) end
-    relaySend(to, name, age, "P", 1, table.concat(parts, ","))
+    if want("P") then relaySend(to, name, age, "P", 1, table.concat(parts, ",")) end
     -- recipes per profession, in smaller parts than the player's own (the name goes in front)
     local bySkill = {}
-    for spell, skill in pairs(m.recipeSkill or {}) do
+    for spell, skill in pairs(want("R") and m.recipeSkill or {}) do
       if m.recipes[spell] then bySkill[skill] = bySkill[skill] or {}; table.insert(bySkill[skill], b36(spell)) end
     end
     for skill, ids in pairs(bySkill) do
@@ -1182,17 +1352,17 @@ local function relayMember(to, name)
       for i, c in ipairs(chunks) do relaySend(to, name, age, "R", skill .. "." .. i, skill .. "|" .. i .. "|" .. #chunks .. "|" .. c) end
     end
   end
-  for skill, body in pairs(m.tradeLinks or {}) do relaySend(to, name, age, "T", skill, skill .. "|" .. body) end
-  if m.cooldowns and next(m.cooldowns) then
+  for skill, body in pairs(want("T") and m.tradeLinks or {}) do relaySend(to, name, age, "T", skill, skill .. "|" .. body) end
+  if m.cooldowns and next(m.cooldowns) and want("C") then
     local parts = {}
     for cd, ready in pairs(m.cooldowns) do parts[#parts + 1] = cd .. ":" .. (ready > 0 and math.max(0, ready - now) or 0) end
     relaySend(to, name, age, "C", 1, table.concat(parts, ","))
   end
-  if m.statusT then
+  if m.statusT and want("S") then
     relaySend(to, name, age, "S", 1, tostring(m.phase or "") .. "|" .. (m.gearBad or 0) .. "|" .. (m.gearCheck or 0) .. "|"
       .. cutBytes(tostring(m.gearReason or ""):gsub("|", "/"), 150) .. "|" .. (m.level or 0))
   end
-  if m.gearListT then
+  if m.gearListT and want("Q") then
     local list = {}
     for i = 1, MAX_PARTS do if m.gearList and m.gearList[i] then list[#list + 1] = m.gearList[i] end end
     if not list[1] then relaySend(to, name, age, "Q", 0, "0|0") end
@@ -1208,10 +1378,10 @@ local function relayMember(to, name)
     end
   end
   local lchunks = chunked(locks, 160)
-  if locks[1] then
+  if locks[1] and want("L") then
     for i, c in ipairs(lchunks) do relaySend(to, name, age, "L", i, i .. "|" .. #lchunks .. "|" .. c) end
   end
-  if m.gate and m.gate.v14 and type(m.phase) == "number" then
+  if m.gate and m.gate.v14 and type(m.phase) == "number" and want("D") then
     local passes = {}
     for q in pairs(m.passes or {}) do passes[#passes + 1] = q end
     table.sort(passes)
@@ -1224,10 +1394,11 @@ end
 handlers.g = function(sender, list)
   if not RTH.IsGuildMember(sender) then return end
   local n = 0
-  for name in (list or ""):gmatch("[^,]+") do
+  for e in (list or ""):gmatch("[^,]+") do
     n = n + 1
     if n > RELAY_MAX_NAMES then break end
-    relayMember(sender, name)
+    local name, kinds = e:match("^([^:]+):?(%w*)$")   -- "name:kinds" = only those kinds (filling a gap)
+    if name then relayMember(sender, name, kinds ~= "" and maskOf(kinds) or nil) end
   end
 end
 
@@ -1241,7 +1412,16 @@ handlers.s = function(sender, name, age, kind, ...)
   local heard = time() - age
   local old = RTH.db.group.members[name]
   local prevSeen = old and type(old.seen) == "number" and old.seen or nil
-  if prevSeen and prevSeen > heard + 30 then return end   -- ours is newer
+  local gap = relayMissing[name]
+  local keepPhase   -- filling a gap from an older copy: the phase we already know (newer) stays
+  if prevSeen and prevSeen > heard + 30 then
+    -- ours is newer: only a kind we had NOTHING of when we asked (RelayPick), and only from the one sender that
+    -- first filled it (two copies of the same kind never mix)
+    local b = KIND_BIT[kind]
+    if not (gap and b and hasBit(gap.bits, b) and (gap.by[kind] == nil or gap.by[kind] == sender)) then return end
+    keepPhase = old and type(old.phase) == "number" and old.phase or nil
+  end
+  if gap and KIND_BIT[kind] and gap.by[kind] == nil then gap.by[kind] = sender end   -- (a newer copy too: it wins)
   if kind == "V" then
     local v = ...
     if type(v) == "string" and v:match("^%d+[%.%d]*$") then member(name).version = v end
@@ -1253,6 +1433,8 @@ handlers.s = function(sender, name, age, kind, ...)
   -- heard = when the sender last heard THEM, not now (S and P just wrote "now": it's only a copy)
   local m = member(name)
   m.seen = math.max(heard, prevSeen or 0)
+  if keepPhase then m.phase = keepPhase end   -- (D also writes the phase: an older report never moves a newer one)
+  noteNews(name)   -- a copy from our own login round: tell the players already online (news "a")
   if kind == "S" then m.statusT = heard end
   if kind == "Q" then m.gearListT = heard end
 end

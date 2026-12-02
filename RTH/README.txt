@@ -71,7 +71,8 @@ Gold from or to anyone outside the guild is a rule break - so RTH stops it befor
 - Mail: the Send button is greyed out ("Blocked") while a mail to someone outside the guild has gold or COD on
   it (items are fine); taking gold from their mail or paying their COD is stopped too - send it back instead.
 - Trading with someone outside the guild: the window opens, but the Trade button is greyed out ("Blocked"),
-  because they almost always want a tip. A popup explains it.
+  because they almost always want a tip. A popup explains it. One exception: loot from a dungeon you ran
+  together (it shows a trade timer) can still be handed over, as long as no gold is in the trade.
 In a trade with a guild member, the Trade button is greyed out while their side holds an item you're not allowed
 to have (red mark) - ask them to take it out. A vendor item with a red mark asks "Buy it anyway?" first.
 A raid set to 25 players shows a warning before anyone zones in (10-man only).
@@ -121,7 +122,9 @@ GOOD TO KNOW
   are online, otherwise from any guild member online with RTH.
 - Players who are offline: anyone online passes on the last info they heard from them (professions, recipes,
   gear, lockouts, phase), so you don't have to be online at the same time. Their own RTH replaces it when they
-  come back. (Needs the newer RTH on both sides; older copies keep working as before.)
+  come back. It happens when you log in, when anyone else logs in, and right after a login brings in newer
+  info - and if your copy lacks something (say their recipes), anyone holding it fills just that part, without
+  replacing anything newer you already have. (Needs the newer RTH on both sides; older copies keep working.)
 - Everyone in the guild who runs RTH (and said Yes) is in the core group automatically - no party or list
   needed. Switching the challenge off on the Rules tab takes you out.
   The names box on the Rules tab is only for extra players (for example someone without RTH).

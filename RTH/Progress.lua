@@ -568,6 +568,8 @@ if LFDQueueFrameSpecificListButton_SetDungeon and LFDQueueFrame_SetType then
     if not p then return end
     button.enableButton:SetChecked(false)
     button.enableButton:Disable()
+    -- Blizzard's own lock icon in place of the box, like a server lock (Blizzard re-sets both on every redraw)
+    if button.lockedIndicator then button.enableButton:Hide(); button.lockedIndicator:Show() end
     button.instanceName:SetText("|cff808080" ..   -- dark grey on purpose: locked = looks unavailable
       tostring((GetLFGDungeonInfo(dungeonID))) .. " - " .. RTH.PhaseLabel(p) .. "|r")
   end)
